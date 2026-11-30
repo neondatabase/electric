@@ -670,6 +670,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
   >()
 
   #started = false
+  #startPromise?: Promise<void>
+  #resumeAfterStart = false
+  #pauseEpoch = 0
   #syncState: ShapeStreamState
   #connected: boolean = false
   #mode: LogMode
@@ -736,6 +739,8 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
     this.#pauseLock = new PauseLock({
       onAcquired: () => {
+        this.#pauseEpoch++
+        this.#resumeAfterStart = false
         this.#syncState = this.#syncState.pause()
         if (this.#started) {
           this.#requestAbortController?.abort(PAUSE_STREAM)
@@ -744,6 +749,13 @@ export class ShapeStream<T extends Row<unknown> = Row>
       onReleased: () => {
         if (!this.#started) return
         if (this.options.signal?.aborted) return
+        if (this.#startPromise) {
+          // Wait for the unwinding request loop to finish #teardown() before
+          // starting the resumed loop so they cannot overlap or clobber
+          // #requestAbortController.
+          this.#resumeAfterStart = true
+          return
+        }
         // Don't transition syncState here — let #requestShape handle
         // the PausedState→previous transition so it can detect
         // resumingFromPause and avoid live long-polling.
@@ -837,8 +849,36 @@ export class ShapeStream<T extends Row<unknown> = Row>
     return this.#mode
   }
 
-  async #start(): Promise<void> {
+  #start(): Promise<void> {
+    if (this.#startPromise) {
+      return this.#startPromise
+    }
+
     this.#started = true
+    this.#resumeAfterStart = false
+
+    const runPromise = this.#runStartLoop().finally(() => {
+      if (this.#startPromise === runPromise) {
+        this.#startPromise = undefined
+      }
+      if (
+        this.#resumeAfterStart &&
+        this.#started &&
+        !this.#pauseLock.isPaused &&
+        !this.options.signal?.aborted
+      ) {
+        this.#resumeAfterStart = false
+        this.#start().catch(() => {
+          // Errors from #start are handled internally via onError.
+          // This catch prevents unhandled promise rejection in Node/Bun.
+        })
+      }
+    })
+    this.#startPromise = runPromise
+    return runPromise
+  }
+
+  async #runStartLoop(): Promise<void> {
     this.#subscribeToWakeDetection()
 
     try {
@@ -884,6 +924,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
                 `Error: ${err instanceof Error ? err.message : String(err)}`,
               new Error(`stack trace`)
             )
+            this.#resumeAfterStart = false
             if (err instanceof Error) {
               this.#sendErrorToSubscribers(err)
             }
@@ -901,16 +942,17 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
           await this.#backoffOnErrorRetry(this.#consecutiveErrorRetries)
           if (this.options.signal?.aborted) {
+            this.#resumeAfterStart = false
             this.#teardown()
             return
           }
 
-          // Restart from current offset
-          this.#started = false
-          return this.#start()
+          // Restart from current offset within the same active run
+          return this.#runStartLoop()
         }
         // onError returned void, meaning it doesn't want to retry
         // This is an unrecoverable error, notify subscribers
+        this.#resumeAfterStart = false
         if (err instanceof Error) {
           this.#sendErrorToSubscribers(err)
         }
@@ -920,6 +962,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
       // No onError handler provided, this is an unrecoverable error
       // Notify subscribers and throw
+      this.#resumeAfterStart = false
       if (err instanceof Error) {
         this.#sendErrorToSubscribers(err)
       }
@@ -993,6 +1036,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
       !this.options.subscribe &&
       (this.options.signal?.aborted || this.#syncState.isUpToDate)
     ) {
+      this.#resumeAfterStart = false
       return
     }
 
@@ -1004,11 +1048,21 @@ export class ShapeStream<T extends Row<unknown> = Row>
       this.#recentRequestEntries = []
     }
 
+    // Re-check after #checkFastLoop before unwrapping PausedState
+    if (this.#pauseLock.isPaused) {
+      if (activeCacheBuster) {
+        this.#pendingRequestShapeCacheBuster = activeCacheBuster
+      }
+      return
+    }
+
     let resumingFromPause = false
     if (this.#syncState instanceof PausedState) {
       resumingFromPause = true
       this.#syncState = this.#syncState.resume()
     }
+    this.#resumeAfterStart = false
+    const pauseEpoch = this.#pauseEpoch
 
     const { url, signal } = this.options
     const { fetchUrl, requestHeaders } = await this.#constructUrl(
@@ -1020,20 +1074,22 @@ export class ShapeStream<T extends Row<unknown> = Row>
       fetchUrl.searchParams.set(CACHE_BUSTER_QUERY_PARAM, activeCacheBuster)
       fetchUrl.searchParams.sort()
     }
-    const abortListener = await this.#createAbortListener(signal)
-    const requestAbortController = this.#requestAbortController! // we know that it is not undefined because it is set by `this.#createAbortListener`
+    const { requestAbortController, abortListener } =
+      this.#createAbortListener(signal)
 
     // Re-check after async setup — the lock may have been acquired
-    // during URL construction or abort controller creation (e.g., by
-    // requestSnapshot), when the abort controller didn't exist yet.
-    if (this.#pauseLock.isPaused) {
+    // (or acquired and released) during URL construction, when the
+    // abort controller didn't exist yet.
+    if (this.#pauseLock.isPaused || this.#pauseEpoch !== pauseEpoch) {
       if (abortListener && signal) {
         signal.removeEventListener(`abort`, abortListener)
       }
       if (activeCacheBuster) {
         this.#pendingRequestShapeCacheBuster = activeCacheBuster
       }
-      this.#requestAbortController = undefined
+      if (this.#requestAbortController === requestAbortController) {
+        this.#requestAbortController = undefined
+      }
       return
     }
 
@@ -1120,7 +1176,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
       if (abortListener && signal) {
         signal.removeEventListener(`abort`, abortListener)
       }
-      this.#requestAbortController = undefined
+      if (this.#requestAbortController === requestAbortController) {
+        this.#requestAbortController = undefined
+      }
     }
 
     this.#tickPromiseResolver?.()
@@ -1362,25 +1420,31 @@ export class ShapeStream<T extends Row<unknown> = Row>
     }
   }
 
-  async #createAbortListener(signal?: AbortSignal) {
+  #createAbortListener(signal?: AbortSignal): {
+    requestAbortController: AbortController
+    abortListener?: () => void
+  } {
     // Create a new AbortController for this request
-    this.#requestAbortController = new AbortController()
+    const requestAbortController = new AbortController()
+    this.#requestAbortController = requestAbortController
 
     // If user provided a signal, listen to it and pass on the reason for the abort
     if (signal) {
       const abortListener = () => {
-        this.#requestAbortController?.abort(signal.reason)
+        requestAbortController.abort(signal.reason)
       }
 
       signal.addEventListener(`abort`, abortListener, { once: true })
 
       if (signal.aborted) {
         // If the signal is already aborted, abort the request immediately
-        this.#requestAbortController?.abort(signal.reason)
+        requestAbortController.abort(signal.reason)
       }
 
-      return abortListener
+      return { requestAbortController, abortListener }
     }
+
+    return { requestAbortController }
   }
 
   /**
