@@ -1944,4 +1944,329 @@ describe(`ShapeStream`, () => {
       })
     })
   })
+
+  describe(`same-task pause and resume`, () => {
+    it(`recovers without signal TypeError across async abort unwind timings`, async () => {
+      const makeUpToDateResponse = (offset: string) =>
+        new Response(
+          JSON.stringify([
+            {
+              headers: {
+                control: `up-to-date`,
+                global_last_seen_lsn: `10`,
+              },
+            },
+          ]),
+          {
+            status: 200,
+            headers: {
+              'content-type': `application/json`,
+              'electric-handle': `test-handle`,
+              'electric-offset': offset,
+              'electric-cursor': `cursor-1`,
+              'electric-schema': JSON.stringify({ id: { type: `int4` } }),
+            },
+          }
+        )
+
+      for (
+        let abortPromiseJobs = 0;
+        abortPromiseJobs <= 8;
+        abortPromiseJobs++
+      ) {
+        const listeners = new Set<(state: `hidden` | `visible`) => void>()
+        const errors: Error[] = []
+        const localAborter = new AbortController()
+        let liveRequests = 0
+        let resumedNonLiveSeen = false
+        let phase: `initial` | `paused` | `resumed` = `initial`
+        let resolveResumedLive: (() => void) | undefined
+        const resumedLiveReached = new Promise<void>((resolve) => {
+          resolveResumedLive = resolve
+        })
+
+        const stream = new ShapeStream({
+          url: shapeUrl,
+          params: { table: `test` },
+          signal: localAborter.signal,
+          headers: {
+            authorization: async () => `Bearer token`,
+          },
+          runtimeVisibility: {
+            subscribe: (cb) => {
+              listeners.add(cb)
+              return () => listeners.delete(cb)
+            },
+          },
+          onError: (err) => {
+            errors.push(err)
+          },
+          fetchClient: async (input, init) => {
+            const url = new URL(String(input))
+            const isLive = url.searchParams.get(`live`) === `true`
+            if (!isLive) {
+              if (phase === `paused`) {
+                resumedNonLiveSeen = true
+                phase = `resumed`
+              }
+              return makeUpToDateResponse(`0_0`)
+            }
+
+            liveRequests += 1
+            if (phase === `resumed`) {
+              resolveResumedLive?.()
+            }
+
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener(`abort`, async () => {
+                for (let job = 0; job < abortPromiseJobs; job += 1) {
+                  await null
+                }
+                reject(new DOMException(`Aborted`, `AbortError`))
+              })
+            })
+          },
+        })
+
+        stream.subscribe(() => {})
+        await vi.waitFor(() => expect(liveRequests).toBe(1))
+
+        // Pause and immediately resume in the same synchronous task.
+        phase = `paused`
+        for (const listener of listeners) listener(`hidden`)
+        for (const listener of listeners) listener(`visible`)
+
+        await resumedLiveReached
+        await resolveInMacrotask(undefined)
+
+        expect(errors).toEqual([])
+        expect(resumedNonLiveSeen).toBe(true)
+        expect(liveRequests).toBe(2)
+        expect(stream.isConnected()).toBe(true)
+        localAborter.abort()
+      }
+    })
+
+    it(`does not start duplicate loops when paused and resumed during async URL setup`, async () => {
+      const listeners = new Set<(state: `hidden` | `visible`) => void>()
+      const errors: Error[] = []
+      let releaseFirstHeaders!: () => void
+      let headerCalls = 0
+      let liveRequests = 0
+      let resumedNonLiveSeen = false
+      let resolveResumedLive: (() => void) | undefined
+      const resumedLiveReached = new Promise<void>((resolve) => {
+        resolveResumedLive = resolve
+      })
+
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        headers: {
+          authorization: async () => {
+            headerCalls += 1
+            if (headerCalls === 1) {
+              await new Promise<void>((resolve) => {
+                releaseFirstHeaders = resolve
+              })
+            }
+            return `Bearer token`
+          },
+        },
+        runtimeVisibility: {
+          subscribe: (cb) => {
+            listeners.add(cb)
+            return () => listeners.delete(cb)
+          },
+        },
+        onError: (err) => {
+          errors.push(err)
+        },
+        fetchClient: async (input) => {
+          const url = new URL(String(input))
+          if (url.searchParams.get(`live`) !== `true`) {
+            if (headerCalls > 1) {
+              resumedNonLiveSeen = true
+            }
+            return new Response(
+              JSON.stringify([
+                {
+                  headers: {
+                    control: `up-to-date`,
+                    global_last_seen_lsn: `10`,
+                  },
+                },
+              ]),
+              {
+                status: 200,
+                headers: {
+                  'content-type': `application/json`,
+                  'electric-handle': `test-handle`,
+                  'electric-offset': `0_0`,
+                  'electric-cursor': `cursor-1`,
+                  'electric-schema': JSON.stringify({ id: { type: `int4` } }),
+                },
+              }
+            )
+          }
+
+          liveRequests += 1
+          resolveResumedLive?.()
+          return new Promise(() => {})
+        },
+      })
+
+      stream.subscribe(() => {})
+      await vi.waitFor(() => expect(headerCalls).toBe(1))
+
+      // Pause and resume synchronously while the first request is still
+      // awaiting async header generation (before #createAbortListener runs).
+      for (const listener of listeners) listener(`hidden`)
+      for (const listener of listeners) listener(`visible`)
+      releaseFirstHeaders()
+
+      await resumedLiveReached
+      await resolveInMacrotask(undefined)
+
+      expect(errors).toEqual([])
+      expect(resumedNonLiveSeen).toBe(true)
+      expect(liveRequests).toBe(1)
+    })
+
+    it(`remains paused if hidden again in the same task before the previous request unwinds`, async () => {
+      const listeners = new Set<(state: `hidden` | `visible`) => void>()
+      const errors: Error[] = []
+      let liveRequests = 0
+
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        runtimeVisibility: {
+          subscribe: (cb) => {
+            listeners.add(cb)
+            return () => listeners.delete(cb)
+          },
+        },
+        onError: (err) => {
+          errors.push(err)
+        },
+        fetchClient: async (input, init) => {
+          const url = new URL(String(input))
+          if (url.searchParams.get(`live`) !== `true`) {
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'content-type': `application/json`,
+                  'electric-handle': `test-handle`,
+                  'electric-offset': `0_0`,
+                  'electric-cursor': `cursor-1`,
+                  'electric-schema': JSON.stringify({ id: { type: `int4` } }),
+                },
+              }
+            )
+          }
+
+          liveRequests += 1
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener(`abort`, async () => {
+              await null
+              await null
+              reject(new DOMException(`Aborted`, `AbortError`))
+            })
+          })
+        },
+      })
+
+      stream.subscribe(() => {})
+      await vi.waitFor(() => expect(liveRequests).toBe(1))
+
+      for (const listener of listeners) listener(`hidden`)
+      for (const listener of listeners) listener(`visible`)
+      for (const listener of listeners) listener(`hidden`)
+
+      await resolveInMacrotask(undefined)
+      expect(errors).toEqual([])
+      expect(stream.isPaused()).toBe(true)
+      expect(liveRequests).toBe(1)
+    })
+
+    it(`does not let an unwinding loop teardown reject a resumed forceDisconnectAndRefresh`, async () => {
+      const listeners = new Set<(state: `hidden` | `visible`) => void>()
+      const errors: Error[] = []
+      let liveRequests = 0
+      let phase: `initial` | `paused` | `resumed` = `initial`
+      let resolveResumedLive: (() => void) | undefined
+      const resumedLiveReached = new Promise<void>((resolve) => {
+        resolveResumedLive = resolve
+      })
+
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        runtimeVisibility: {
+          subscribe: (cb) => {
+            listeners.add(cb)
+            return () => listeners.delete(cb)
+          },
+        },
+        onError: (err) => {
+          errors.push(err)
+        },
+        fetchClient: async (input, init) => {
+          const url = new URL(String(input))
+          if (url.searchParams.get(`live`) !== `true`) {
+            return new Response(
+              JSON.stringify([
+                {
+                  headers: {
+                    control: `up-to-date`,
+                    global_last_seen_lsn: `10`,
+                  },
+                },
+              ]),
+              {
+                status: 200,
+                headers: {
+                  'content-type': `application/json`,
+                  'electric-handle': `test-handle`,
+                  'electric-offset': `0_0`,
+                  'electric-cursor': `cursor-1`,
+                  'electric-schema': JSON.stringify({ id: { type: `int4` } }),
+                },
+              }
+            )
+          }
+
+          liveRequests += 1
+          if (phase === `resumed`) {
+            resolveResumedLive?.()
+          }
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener(`abort`, async () => {
+              for (let i = 0; i < 4; i++) await null
+              reject(new DOMException(`Aborted`, `AbortError`))
+            })
+          })
+        },
+      })
+
+      stream.subscribe(() => {})
+      await vi.waitFor(() => expect(liveRequests).toBe(1))
+
+      phase = `paused`
+      for (const listener of listeners) listener(`hidden`)
+      for (const listener of listeners) listener(`visible`)
+      phase = `resumed`
+
+      await resumedLiveReached
+      await expect(stream.forceDisconnectAndRefresh()).resolves.toBeUndefined()
+      expect(errors).toEqual([])
+      expect(stream.isConnected()).toBe(true)
+    })
+  })
 })
