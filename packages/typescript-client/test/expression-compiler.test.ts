@@ -18,6 +18,11 @@ describe(`compileExpression`, () => {
       expect(compileExpression(expr, camelToSnake)).toBe(`"user_id"`)
     })
 
+    it(`should compile column references where a digit precedes the boundary with mapper`, () => {
+      const expr: SerializedExpression = { type: `ref`, column: `sha256Hash` }
+      expect(compileExpression(expr, camelToSnake)).toBe(`"sha256_hash"`)
+    })
+
     it(`should quote identifiers with special characters`, () => {
       const expr: SerializedExpression = { type: `ref`, column: `has"quote` }
       expect(compileExpression(expr)).toBe(`"has""quote"`)
