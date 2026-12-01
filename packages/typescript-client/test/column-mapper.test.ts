@@ -113,6 +113,13 @@ describe(`camelToSnake`, () => {
   it(`should handle mixed patterns`, () => {
     expect(camelToSnake(`userProfileImageURL`)).toBe(`user_profile_image_url`)
   })
+
+  it(`should insert an underscore when a digit precedes an uppercase letter`, () => {
+    expect(camelToSnake(`sha256Hash`)).toBe(`sha256_hash`)
+    expect(camelToSnake(`oauth2Token`)).toBe(`oauth2_token`)
+    expect(camelToSnake(`address1Line`)).toBe(`address1_line`)
+    expect(camelToSnake(`v2Payload`)).toBe(`v2_payload`)
+  })
 })
 
 describe(`roundtrip conversions`, () => {
@@ -138,6 +145,20 @@ describe(`roundtrip conversions`, () => {
       const camelCase = snakeToCamel(original)
       const backToSnake = camelToSnake(camelCase)
       expect(backToSnake).toBe(original)
+    }
+  })
+
+  it(`should roundtrip columns where a digit precedes the boundary`, () => {
+    const testCases = [
+      `sha256_hash`,
+      `oauth2_token`,
+      `address1_line`,
+      `v2_payload`,
+    ]
+
+    for (const original of testCases) {
+      const camelCase = snakeToCamel(original)
+      expect(camelToSnake(camelCase)).toBe(original)
     }
   })
 
@@ -201,6 +222,14 @@ describe(`snakeCamelMapper`, () => {
 
     expect(mapper.encode(`userId`)).toBe(`user_id`)
     expect(mapper.encode(`projectId`)).toBe(`project_id`)
+  })
+
+  it(`should encode columns where a digit precedes the boundary`, () => {
+    const mapper = snakeCamelMapper()
+
+    expect(mapper.decode(`sha256_hash`)).toBe(`sha256Hash`)
+    expect(mapper.encode(`sha256Hash`)).toBe(`sha256_hash`)
+    expect(mapper.encode(`v2Payload`)).toBe(`v2_payload`)
   })
 
   it(`should create a mapper with explicit mapping from schema`, () => {
