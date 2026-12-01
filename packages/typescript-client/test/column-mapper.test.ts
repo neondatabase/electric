@@ -113,6 +113,16 @@ describe(`camelToSnake`, () => {
   it(`should handle mixed patterns`, () => {
     expect(camelToSnake(`userProfileImageURL`)).toBe(`user_profile_image_url`)
   })
+
+  it(`should preserve word boundaries after digits`, () => {
+    expect(camelToSnake(`sha256Hash`)).toBe(`sha256_hash`)
+    expect(camelToSnake(`oauth2Token`)).toBe(`oauth2_token`)
+    expect(camelToSnake(`address1Line`)).toBe(`address1_line`)
+    expect(camelToSnake(`v2Payload`)).toBe(`v2_payload`)
+    expect(camelToSnake(`v2URL`)).toBe(`v2_url`)
+    expect(camelToSnake(`v2HTTPServer`)).toBe(`v2_http_server`)
+    expect(camelToSnake(`sha256_Hash`)).toBe(`sha256__hash`)
+  })
 })
 
 describe(`roundtrip conversions`, () => {
@@ -122,6 +132,12 @@ describe(`roundtrip conversions`, () => {
       `project_id`,
       `created_at`,
       `user_profile_image_url`,
+      `sha256_hash`,
+      `oauth2_token`,
+      `address1_line`,
+      `v2_payload`,
+      `a1_b2_c3`,
+      `sha256__hash`,
     ]
 
     for (const original of testCases) {

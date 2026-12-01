@@ -809,6 +809,42 @@ describe(`ShapeStream`, () => {
     expect(url.searchParams.get(`where`)).toEqual(`user_id = $1`)
   })
 
+  it(`should encode digit-preceded camelCase boundaries in columns and where with snakeCamelMapper`, async () => {
+    const eventTarget = new EventTarget()
+    const requestedUrls: Array<string> = []
+    const fetchWrapper = (
+      ...args: Parameters<typeof fetch>
+    ): Promise<Response> => {
+      requestedUrls.push(args[0].toString())
+      eventTarget.dispatchEvent(new Event(`fetch`))
+      return Promise.resolve(Response.error())
+    }
+
+    const aborter = new AbortController()
+    const stream = new ShapeStream({
+      url: shapeUrl,
+      params: {
+        table: `files`,
+        columns: [`id`, `sha256Hash`],
+        where: `sha256Hash = $1`,
+        params: [`abc`],
+      },
+      signal: aborter.signal,
+      fetchClient: fetchWrapper,
+      columnMapper: snakeCamelMapper(),
+    })
+
+    const unsub = stream.subscribe(() => unsub())
+
+    await new Promise((resolve) =>
+      eventTarget.addEventListener(`fetch`, resolve, { once: true })
+    )
+
+    const url = new URL(requestedUrls[0])
+    expect(url.searchParams.get(`columns`)).toEqual(`"id","sha256_hash"`)
+    expect(url.searchParams.get(`where`)).toEqual(`sha256_hash = $1`)
+  })
+
   it(`should quote columns even when columnMapper is not provided`, async () => {
     const eventTarget = new EventTarget()
     const requestedUrls: Array<string> = []

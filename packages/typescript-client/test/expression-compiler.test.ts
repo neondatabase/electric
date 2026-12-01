@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { compileExpression, compileOrderBy } from '../src/expression-compiler'
-import { camelToSnake } from '../src/column-mapper'
+import { camelToSnake, snakeCamelMapper } from '../src/column-mapper'
 import type {
   SerializedExpression,
   SerializedOrderByClause,
@@ -548,5 +548,11 @@ describe(`integration with columnMapper`, () => {
     expect(compileOrderBy(orderByExpr, camelToSnake)).toBe(
       `"created_at" DESC NULLS FIRST`
     )
+    expect(
+      compileExpression(
+        { type: `ref`, column: `sha256Hash` },
+        snakeCamelMapper().encode
+      )
+    ).toBe(`"sha256_hash"`)
   })
 })
