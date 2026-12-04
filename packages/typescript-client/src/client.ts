@@ -2199,29 +2199,35 @@ export class ShapeStream<T extends Row<unknown> = Row>
         allowReentrantPublishBypass: true,
       })
 
-      // On cold start the stream's offset is still at "now". Advance it
-      // to the snapshot's position so no updates are missed in between.
-      if (responseOffset !== null || responseHandle !== null) {
-        const transition = this.#syncState.handleResponseMetadata({
-          status: 200,
-          responseHandle,
-          responseOffset,
-          responseCursor: null,
-          expiredHandle: null,
-          now: Date.now(),
-          maxStaleCacheRetries: this.#maxStaleCacheRetries,
-          createCacheBuster,
-        })
-        if (transition.action === `accepted`) {
-          this.#syncState = transition.state
-        } else {
-          console.warn(
-            `[Electric] Snapshot response metadata was not accepted ` +
-              `by state "${this.#syncState.kind}" (action: ${transition.action}). ` +
-              `Stream offset was not advanced from snapshot.`,
-            new Error(`stack trace`)
-          )
+      if (this.#syncState.offset === `now`) {
+        // On cold start the stream's offset is still at "now". Advance it
+        // to the snapshot's position so no updates are missed in between.
+        if (responseOffset !== null || responseHandle !== null) {
+          const transition = this.#syncState.handleResponseMetadata({
+            status: 200,
+            responseHandle,
+            responseOffset,
+            responseCursor: null,
+            expiredHandle: null,
+            now: Date.now(),
+            maxStaleCacheRetries: this.#maxStaleCacheRetries,
+            createCacheBuster,
+          })
+          if (transition.action === `accepted`) {
+            this.#syncState = transition.state
+          } else {
+            console.warn(
+              `[Electric] Snapshot response metadata was not accepted ` +
+                `by state "${this.#syncState.kind}" (action: ${transition.action}). ` +
+                `Stream offset was not advanced from snapshot.`,
+              new Error(`stack trace`)
+            )
+          }
         }
+      } else if (!this.#syncState.handle && responseHandle) {
+        // Adopt the server-assigned handle on cold start without advancing
+        // the stream's offset past un-fetched or aborted in-flight changes.
+        this.#syncState = this.#syncState.withHandle(responseHandle)
       }
 
       return {
