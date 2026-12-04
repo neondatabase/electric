@@ -510,6 +510,373 @@ describe(`ShapeStream`, () => {
     })
   })
 
+  it(`requestSnapshot does not advance stream offset past an aborted in-flight live response`, async () => {
+    const requestedUrls: Array<URL> = []
+    let liveRequestStartedResolve!: () => void
+    const liveRequestStarted = new Promise<void>((resolve) => {
+      liveRequestStartedResolve = resolve
+    })
+    let liveAborted = false
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString())
+      requestedUrls.push(url)
+
+      if (url.searchParams.has(`subset__where`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              metadata: {
+                snapshot_mark: 1,
+                xmin: `10`,
+                xmax: `12`,
+                xip_list: [],
+                database_lsn: `500`,
+              },
+              data: [
+                {
+                  key: `items/1`,
+                  value: { id: `1` },
+                  headers: {
+                    operation: `insert`,
+                    relation: [`public`, `items`],
+                  },
+                },
+              ],
+            }),
+            {
+              status: 200,
+              headers: {
+                'content-type': `application/json`,
+                'electric-handle': `h1`,
+                'electric-offset': `27046064_0`,
+                'electric-schema': `{"id":{"type":"text"}}`,
+              },
+            }
+          )
+        )
+      }
+
+      const offset = url.searchParams.get(`offset`)
+      const isLive = url.searchParams.get(`live`) === `true`
+
+      if (offset === `now`) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              { headers: { control: `up-to-date` }, offset: `0_inf` },
+            ]),
+            {
+              status: 200,
+              headers: {
+                'content-type': `application/json`,
+                'electric-handle': `h1`,
+                'electric-offset': `0_inf`,
+                'electric-schema': `{"id":{"type":"text"}}`,
+              },
+            }
+          )
+        )
+      }
+
+      if (offset === `0_inf` && isLive) {
+        liveRequestStartedResolve()
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            `abort`,
+            () => {
+              liveAborted = true
+              reject(
+                init.signal?.reason ?? new DOMException(`Aborted`, `AbortError`)
+              )
+            },
+            { once: true }
+          )
+        })
+      }
+
+      if (offset === `0_inf` && !isLive) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                key: `items/1`,
+                value: { id: `1` },
+                headers: {
+                  operation: `insert`,
+                  relation: [`public`, `items`],
+                  txids: [10],
+                  lsn: `400`,
+                },
+                offset: `27046064_0`,
+              },
+              {
+                key: `items/3`,
+                value: { id: `3` },
+                headers: {
+                  operation: `insert`,
+                  relation: [`public`, `items`],
+                  txids: [11],
+                  lsn: `450`,
+                },
+                offset: `27046064_0`,
+              },
+              { headers: { control: `up-to-date` }, offset: `27046064_0` },
+            ]),
+            {
+              status: 200,
+              headers: {
+                'content-type': `application/json`,
+                'electric-handle': `h1`,
+                'electric-offset': `27046064_0`,
+                'electric-schema': `{"id":{"type":"text"}}`,
+              },
+            }
+          )
+        )
+      }
+
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          `abort`,
+          () =>
+            reject(
+              init.signal?.reason ?? new DOMException(`Aborted`, `AbortError`)
+            ),
+          { once: true }
+        )
+      })
+    })
+
+    const stream = new ShapeStream({
+      url: shapeUrl,
+      params: { table: `items` },
+      log: `changes_only`,
+      offset: `now`,
+      signal: aborter.signal,
+      fetchClient: fetchMock,
+    })
+
+    const receivedKeys: string[] = []
+    stream.subscribe((messages) => {
+      for (const msg of messages) {
+        if (isChangeMessage(msg)) {
+          receivedKeys.push(msg.key)
+        }
+      }
+    })
+
+    await liveRequestStarted
+
+    await stream.requestSnapshot({ where: `id = 1` })
+    expect(liveAborted).toBe(true)
+
+    await vi.waitFor(() => {
+      expect(receivedKeys).toContain(`items/3`)
+    })
+
+    // items/1 came from snapshot and was deduplicated on resume; items/3 was delivered
+    expect(receivedKeys).toEqual([`items/1`, `items/3`])
+
+    const resumeRequest = requestedUrls.find(
+      (u) =>
+        !u.searchParams.has(`subset__where`) &&
+        u.searchParams.get(`live`) !== `true` &&
+        u.searchParams.get(`offset`) !== `now`
+    )
+    expect(resumeRequest?.searchParams.get(`offset`)).toBe(`0_inf`)
+  })
+
+  it(`requestSnapshot advances offset from "now" on cold start before initial sync completes`, async () => {
+    const requestedUrls: Array<URL> = []
+    let initialRequestStartedResolve!: () => void
+    const initialRequestStarted = new Promise<void>((resolve) => {
+      initialRequestStartedResolve = resolve
+    })
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString())
+      requestedUrls.push(url)
+
+      if (url.searchParams.has(`subset__where`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              metadata: {
+                snapshot_mark: 1,
+                xmin: `1`,
+                xmax: `2`,
+                xip_list: [],
+                database_lsn: `100`,
+              },
+              data: [],
+            }),
+            {
+              status: 200,
+              headers: {
+                'content-type': `application/json`,
+                'electric-handle': `h-cold`,
+                'electric-offset': `27046064_0`,
+                'electric-schema': `{"id":{"type":"text"}}`,
+              },
+            }
+          )
+        )
+      }
+
+      if (url.searchParams.get(`offset`) === `now`) {
+        initialRequestStartedResolve()
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            `abort`,
+            () =>
+              reject(
+                init.signal?.reason ?? new DOMException(`Aborted`, `AbortError`)
+              ),
+            { once: true }
+          )
+        })
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify([
+            { headers: { control: `up-to-date` }, offset: `27046064_0` },
+          ]),
+          {
+            status: 200,
+            headers: {
+              'content-type': `application/json`,
+              'electric-handle': `h-cold`,
+              'electric-offset': `27046064_0`,
+              'electric-schema': `{"id":{"type":"text"}}`,
+            },
+          }
+        )
+      )
+    })
+
+    const stream = new ShapeStream({
+      url: shapeUrl,
+      params: { table: `items` },
+      log: `changes_only`,
+      offset: `now`,
+      signal: aborter.signal,
+      fetchClient: fetchMock,
+    })
+
+    stream.subscribe(() => {})
+    await initialRequestStarted
+
+    await stream.requestSnapshot({ where: `id = 1` })
+
+    await vi.waitFor(() => {
+      expect(stream.isUpToDate).toBe(true)
+    })
+
+    const resumeRequest = requestedUrls.find(
+      (u) =>
+        !u.searchParams.has(`subset__where`) &&
+        u.searchParams.get(`offset`) !== `now`
+    )
+    expect(resumeRequest?.searchParams.get(`offset`)).toBe(`27046064_0`)
+    expect(resumeRequest?.searchParams.get(`handle`)).toBe(`h-cold`)
+  })
+
+  it(`requestSnapshot keeps "-1" offset on cold start and adopts only handle`, async () => {
+    const requestedUrls: Array<URL> = []
+    let initialRequestStartedResolve!: () => void
+    const initialRequestStarted = new Promise<void>((resolve) => {
+      initialRequestStartedResolve = resolve
+    })
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input.toString())
+      requestedUrls.push(url)
+
+      if (url.searchParams.has(`subset__where`)) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              metadata: {
+                snapshot_mark: 1,
+                xmin: `1`,
+                xmax: `2`,
+                xip_list: [],
+                database_lsn: `100`,
+              },
+              data: [],
+            }),
+            {
+              status: 200,
+              headers: {
+                'content-type': `application/json`,
+                'electric-handle': `h-cold`,
+                'electric-offset': `27046064_0`,
+                'electric-schema': `{"id":{"type":"text"}}`,
+              },
+            }
+          )
+        )
+      }
+
+      if (!url.searchParams.has(`handle`)) {
+        initialRequestStartedResolve()
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            `abort`,
+            () =>
+              reject(
+                init.signal?.reason ?? new DOMException(`Aborted`, `AbortError`)
+              ),
+            { once: true }
+          )
+        })
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify([
+            { headers: { control: `up-to-date` }, offset: `27046064_0` },
+          ]),
+          {
+            status: 200,
+            headers: {
+              'content-type': `application/json`,
+              'electric-handle': `h-cold`,
+              'electric-offset': `27046064_0`,
+              'electric-schema': `{"id":{"type":"text"}}`,
+            },
+          }
+        )
+      )
+    })
+
+    const stream = new ShapeStream({
+      url: shapeUrl,
+      params: { table: `items` },
+      log: `changes_only`,
+      signal: aborter.signal,
+      fetchClient: fetchMock,
+    })
+
+    stream.subscribe(() => {})
+    await initialRequestStarted
+
+    await stream.requestSnapshot({ where: `id = 1` })
+
+    await vi.waitFor(() => {
+      expect(stream.isUpToDate).toBe(true)
+    })
+
+    const resumeRequest = requestedUrls.find(
+      (u) =>
+        !u.searchParams.has(`subset__where`) && u.searchParams.has(`handle`)
+    )
+    expect(resumeRequest?.searchParams.get(`offset`)).toBe(`-1`)
+    expect(resumeRequest?.searchParams.get(`handle`)).toBe(`h-cold`)
+  })
+
   it(`should attach specified headers to requests`, async () => {
     const eventTarget = new EventTarget()
     const requestArgs: Array<RequestInit | undefined> = []
