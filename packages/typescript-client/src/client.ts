@@ -104,6 +104,15 @@ function createCacheBuster(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`
 }
 
+/**
+ * Clears in-memory and localStorage shape caches (`expiredShapesCache` and
+ * `upToDateTracker`) and cancels any pending throttled persistence timer.
+ */
+export function clearShapeCaches(): void {
+  expiredShapesCache.clear()
+  upToDateTracker.clear()
+}
+
 type Replica = `full` | `default`
 export type LogMode = `changes_only` | `full`
 
@@ -1081,6 +1090,13 @@ export class ShapeStream<T extends Row<unknown> = Row>
       if (!(e instanceof FetchError)) throw e // should never happen
 
       if (e.status == 409) {
+        if (
+          this.options.signal?.aborted ||
+          requestAbortController.signal.aborted
+        ) {
+          return
+        }
+
         // Upon receiving a 409, start from scratch with the newly
         // provided shape handle (if present). An unconditional cache
         // buster ensures the retry URL is always unique regardless of
@@ -1524,6 +1540,8 @@ export class ShapeStream<T extends Row<unknown> = Row>
     isSseMessage = false,
     opts: { allowReentrantPublishBypass?: boolean } = {}
   ) {
+    if (this.options.signal?.aborted) return
+
     if (!Array.isArray(batch)) {
       console.warn(
         `[Electric] #onMessages called with non-array argument (${typeof batch}). ` +
@@ -1705,12 +1723,19 @@ export class ShapeStream<T extends Row<unknown> = Row>
       requestAbortController.signal
     )
 
+    if (this.options.signal?.aborted || requestAbortController.signal.aborted) {
+      return
+    }
+
     this.#connected = true
     const shouldProcessBody = await this.#onInitialResponse(response)
     if (!shouldProcessBody) return
 
     const schema = this.#syncState.schema! // we know that it is not undefined because it is set by `this.#onInitialResponse`
     const res = await response.text()
+    if (this.options.signal?.aborted || requestAbortController.signal.aborted) {
+      return
+    }
     const messages = res || `[]`
     const batch = this.#messageParser.parse<Array<Message<T>>>(messages, schema)
 
@@ -1762,6 +1787,12 @@ export class ShapeStream<T extends Row<unknown> = Row>
           }
         },
         onmessage: (event: EventSourceMessage) => {
+          if (
+            this.options.signal?.aborted ||
+            requestAbortController.signal.aborted
+          ) {
+            return
+          }
           if (event.data) {
             // event.data is a single JSON object
             const schema = this.#syncState.schema! // we know that it is not undefined because it is set in onopen when we call this.#onInitialResponse
@@ -2319,7 +2350,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
           )
         }
 
-        if (usedHandle) {
+        if (usedHandle && !this.options.signal?.aborted) {
           const shapeKey = canonicalShapeKey(fetchUrl)
           expiredShapesCache.markExpired(shapeKey, usedHandle)
         }
