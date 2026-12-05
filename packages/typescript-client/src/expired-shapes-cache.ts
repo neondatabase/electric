@@ -58,13 +58,22 @@ export class ExpiredShapesCache {
     }
   }
 
+  private removeStorage(): void {
+    if (typeof localStorage === `undefined`) return
+    try {
+      localStorage.removeItem(this.storageKey)
+    } catch {
+      // Ignore localStorage errors
+    }
+  }
+
   constructor() {
     this.load()
   }
 
   clear(): void {
     this.data = {}
-    this.save()
+    this.removeStorage()
   }
 
   delete(shapeUrl: string): void {

@@ -139,17 +139,27 @@ export class UpToDateTracker {
     }
   }
 
+  private removeStorage(): void {
+    if (typeof localStorage === `undefined`) return
+    try {
+      localStorage.removeItem(this.storageKey)
+    } catch {
+      // Ignore localStorage errors
+    }
+  }
+
   /**
    * Clears all tracked up-to-date timestamps.
    * Useful for testing or manual cache invalidation.
    */
   clear(): void {
     this.data = {}
+    this.lastWriteTime = 0
     if (this.pendingSaveTimer) {
       clearTimeout(this.pendingSaveTimer)
       this.pendingSaveTimer = undefined
     }
-    this.save()
+    this.removeStorage()
   }
 
   delete(shapeKey: string): void {

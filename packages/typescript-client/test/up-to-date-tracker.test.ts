@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
-import { type Message, ShapeStream } from '../src'
+import { type Message, ShapeStream, clearShapeCaches } from '../src'
 import { UpToDateTracker, upToDateTracker } from '../src/up-to-date-tracker'
+import { expiredShapesCache } from '../src/expired-shapes-cache'
 
 describe(`UpToDateTracker`, () => {
   let tracker: UpToDateTracker
@@ -586,5 +587,185 @@ describe(`UpToDateTracker`, () => {
     // Without the fix: would hit maxCalls without getting up-to-date
     expect(gotUpToDate).toBe(true)
     expect(fetchCallCount).toBeLessThanOrEqual(3)
+  })
+
+  it(`clearShapeCaches clears both caches, removes localStorage keys, and cancels pending save`, () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(`2026-01-01T00:00:00Z`))
+
+      const tenantAKey = `https://example.com/api/t/A/shapes/tasks`
+      const tenantBKey = `https://example.com/api/t/B/shapes/tasks`
+
+      expiredShapesCache.markExpired(tenantAKey, `expired-handle-A`)
+      // First up-to-date writes immediately; second within 60s arms pendingSaveTimer.
+      upToDateTracker.recordUpToDate(tenantAKey, `cursor-a1`)
+      vi.advanceTimersByTime(1_000)
+      upToDateTracker.recordUpToDate(tenantAKey, `cursor-a2`)
+
+      clearShapeCaches()
+
+      expect(upToDateTracker.shouldEnterReplayMode(tenantAKey)).toBe(null)
+      expect(expiredShapesCache.getExpiredHandle(tenantAKey)).toBe(null)
+      expect(localStorage.getItem(`electric_up_to_date_tracker`)).toBe(null)
+      expect(localStorage.getItem(`electric_expired_shapes`)).toBe(null)
+
+      // Advancing past the 60s throttle must not resurrect tenant A from a cancelled timer.
+      vi.advanceTimersByTime(65_000)
+      expect(localStorage.getItem(`electric_up_to_date_tracker`)).toBe(null)
+
+      // New session for tenant B must persist only tenant B.
+      upToDateTracker.recordUpToDate(tenantBKey, `cursor-b1`)
+      vi.advanceTimersByTime(65_000)
+      const stored = JSON.parse(
+        localStorage.getItem(`electric_up_to_date_tracker`) || `{}`
+      )
+      expect(Object.keys(stored)).toEqual([tenantBKey])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it(`does not record up-to-date or deliver messages when stream is aborted while response body resolves`, async () => {
+    const tenantAUrl = `https://example.com/api/t/A/shapes/tasks`
+    let releaseBody!: (text: string) => void
+    const bodyPromise = new Promise<string>((resolve) => {
+      releaseBody = resolve
+    })
+    let bodyReadingStarted!: () => void
+    const startedPromise = new Promise<void>((resolve) => {
+      bodyReadingStarted = resolve
+    })
+
+    const delayedResponse = {
+      ok: true,
+      status: 200,
+      statusText: `OK`,
+      headers: new Headers({
+        'electric-handle': `handle-A`,
+        'electric-offset': `0_0`,
+        'electric-schema': `{}`,
+        'electric-cursor': `cursor-A`,
+        'electric-up-to-date': ``,
+      }),
+      text: () => {
+        bodyReadingStarted()
+        return bodyPromise
+      },
+    } as unknown as Response
+
+    fetchMock.mockResolvedValueOnce(delayedResponse)
+
+    const received: Message[][] = []
+    const stream = new ShapeStream({
+      url: tenantAUrl,
+      signal: aborter.signal,
+      fetchClient: fetchMock,
+      subscribe: true,
+    })
+
+    stream.subscribe((msgs) => {
+      received.push(msgs)
+    })
+
+    await startedPromise
+    aborter.abort()
+    stream.unsubscribeAll()
+    clearShapeCaches()
+
+    // Now the in-flight response finishes reading after abort + sign-out clear.
+    releaseBody(JSON.stringify([{ headers: { control: `up-to-date` } }]))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(upToDateTracker.shouldEnterReplayMode(tenantAUrl)).toBe(null)
+    expect(localStorage.getItem(`electric_up_to_date_tracker`)).toBe(null)
+    expect(received).toHaveLength(0)
+  })
+
+  it(`does not record up-to-date from SSE stream once aborted`, async () => {
+    const tenantAUrl = `https://example.com/api/t/A/shapes/tasks`
+    const encoder = new TextEncoder()
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c
+      },
+    })
+
+    let sseOpened!: () => void
+    const sseOpenedPromise = new Promise<void>((resolve) => {
+      sseOpened = resolve
+    })
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            { headers: { control: `up-to-date` }, offset: `0_0` },
+          ]),
+          {
+            status: 200,
+            headers: {
+              'content-type': `application/json`,
+              'electric-handle': `handle-A`,
+              'electric-offset': `0_0`,
+              'electric-schema': `{}`,
+              'electric-cursor': `cursor-initial`,
+              'electric-up-to-date': ``,
+            },
+          }
+        )
+      )
+      .mockImplementationOnce(() => {
+        sseOpened()
+        return Promise.resolve(
+          new Response(sseBody, {
+            status: 200,
+            headers: {
+              'content-type': `text/event-stream`,
+              'electric-handle': `handle-A`,
+              'electric-offset': `0_0`,
+              'electric-schema': `{}`,
+              'electric-cursor': `cursor-sse`,
+            },
+          })
+        )
+      })
+
+    const received: Message[][] = []
+    const stream = new ShapeStream({
+      url: tenantAUrl,
+      signal: aborter.signal,
+      fetchClient: fetchMock,
+      liveSse: true,
+      subscribe: true,
+    })
+
+    stream.subscribe((msgs) => {
+      received.push(msgs)
+    })
+
+    await sseOpenedPromise
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(received).toHaveLength(1)
+
+    aborter.abort()
+    clearShapeCaches()
+
+    try {
+      controller.enqueue(
+        encoder.encode(
+          `data: ${JSON.stringify({ headers: { control: `up-to-date` }, offset: `0_1` })}\n\n`
+        )
+      )
+      controller.close()
+    } catch {
+      // Stream may already be cancelled on abort depending on runtime timing.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(upToDateTracker.shouldEnterReplayMode(tenantAUrl)).toBe(null)
+    expect(localStorage.getItem(`electric_up_to_date_tracker`)).toBe(null)
+    expect(received).toHaveLength(1)
   })
 })
