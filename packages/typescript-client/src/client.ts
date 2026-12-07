@@ -670,6 +670,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
   >()
 
   #started = false
+  #activeRun?: Promise<void>
   #syncState: ShapeStreamState
   #connected: boolean = false
   #mode: LogMode
@@ -747,7 +748,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
         // Don't transition syncState here — let #requestShape handle
         // the PausedState→previous transition so it can detect
         // resumingFromPause and avoid live long-polling.
-        this.#start().catch(() => {
+        this.#resume().catch(() => {
           // Errors from #start are handled internally via onError.
           // This catch prevents unhandled promise rejection in Node/Bun.
         })
@@ -837,7 +838,37 @@ export class ShapeStream<T extends Row<unknown> = Row>
     return this.#mode
   }
 
-  async #start(): Promise<void> {
+  async #resume(): Promise<void> {
+    const active = this.#activeRun
+    if (active) {
+      try {
+        await active
+      } catch {
+        // Previous run's error was already handled via onError/subscribers
+      }
+    }
+    if (
+      !this.#started ||
+      this.#pauseLock.isPaused ||
+      this.options.signal?.aborted ||
+      this.#activeRun
+    ) {
+      return
+    }
+    return this.#start()
+  }
+
+  #start(): Promise<void> {
+    const run = this.#runStart()
+    this.#activeRun = run
+    return run.finally(() => {
+      if (this.#activeRun === run) {
+        this.#activeRun = undefined
+      }
+    })
+  }
+
+  async #runStart(): Promise<void> {
     this.#started = true
     this.#subscribeToWakeDetection()
 
@@ -907,7 +938,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
           // Restart from current offset
           this.#started = false
-          return this.#start()
+          return this.#runStart()
         }
         // onError returned void, meaning it doesn't want to retry
         // This is an unrecoverable error, notify subscribers
@@ -1020,8 +1051,8 @@ export class ShapeStream<T extends Row<unknown> = Row>
       fetchUrl.searchParams.set(CACHE_BUSTER_QUERY_PARAM, activeCacheBuster)
       fetchUrl.searchParams.sort()
     }
-    const abortListener = await this.#createAbortListener(signal)
-    const requestAbortController = this.#requestAbortController! // we know that it is not undefined because it is set by `this.#createAbortListener`
+    const { abortListener, requestAbortController } =
+      await this.#createAbortListener(signal)
 
     // Re-check after async setup — the lock may have been acquired
     // during URL construction or abort controller creation (e.g., by
@@ -1033,7 +1064,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
       if (activeCacheBuster) {
         this.#pendingRequestShapeCacheBuster = activeCacheBuster
       }
-      this.#requestAbortController = undefined
+      if (this.#requestAbortController === requestAbortController) {
+        this.#requestAbortController = undefined
+      }
       return
     }
 
@@ -1120,7 +1153,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
       if (abortListener && signal) {
         signal.removeEventListener(`abort`, abortListener)
       }
-      this.#requestAbortController = undefined
+      if (this.#requestAbortController === requestAbortController) {
+        this.#requestAbortController = undefined
+      }
     }
 
     this.#tickPromiseResolver?.()
@@ -1364,23 +1399,26 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
   async #createAbortListener(signal?: AbortSignal) {
     // Create a new AbortController for this request
-    this.#requestAbortController = new AbortController()
+    const requestAbortController = new AbortController()
+    this.#requestAbortController = requestAbortController
 
     // If user provided a signal, listen to it and pass on the reason for the abort
     if (signal) {
       const abortListener = () => {
-        this.#requestAbortController?.abort(signal.reason)
+        requestAbortController.abort(signal.reason)
       }
 
       signal.addEventListener(`abort`, abortListener, { once: true })
 
       if (signal.aborted) {
         // If the signal is already aborted, abort the request immediately
-        this.#requestAbortController?.abort(signal.reason)
+        requestAbortController.abort(signal.reason)
       }
 
-      return abortListener
+      return { requestAbortController, abortListener }
     }
+
+    return { requestAbortController, abortListener: undefined }
   }
 
   /**

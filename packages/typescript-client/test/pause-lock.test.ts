@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
+import { ShapeStream, type RuntimeVisibilityState } from '../src'
 import { PauseLock } from '../src/pause-lock'
 
 describe(`PauseLock`, () => {
@@ -177,5 +178,70 @@ describe(`PauseLock`, () => {
     expect(lock.isPaused).toBe(false)
     expect(onAcquired).toHaveBeenCalledOnce()
     expect(onReleased).toHaveBeenCalledOnce()
+  })
+})
+
+describe(`ShapeStream same-task pause/resume`, () => {
+  it(`survives releasing a pause in the same task that acquired it`, async () => {
+    const upToDate = () =>
+      new Response(JSON.stringify([{ headers: { control: `up-to-date` } }]), {
+        headers: {
+          'content-type': `application/json`,
+          'electric-cursor': `1`,
+          'electric-handle': `handle`,
+          'electric-offset': `0_0`,
+          'electric-schema': `{"id":{"type":"text"}}`,
+          'electric-up-to-date': ``,
+        },
+      })
+
+    for (let abortPromiseJobs = 0; abortPromiseJobs <= 4; abortPromiseJobs++) {
+      const listeners = new Set<(state: RuntimeVisibilityState) => void>()
+      const errors: Array<Error> = []
+      let liveRequests = 0
+      const controller = new AbortController()
+
+      const stream = new ShapeStream({
+        url: `http://localhost:3000/v1/shape`,
+        params: { table: `items` },
+        signal: controller.signal,
+        headers: { Authorization: async () => `Bearer token` },
+        runtimeVisibility: {
+          getCurrentState: () => `visible`,
+          subscribe: (listener) => {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+        },
+        onError: (error) => {
+          errors.push(error)
+        },
+        fetchClient: async (input, init) => {
+          if (!new URL(String(input)).searchParams.has(`live`)) {
+            return upToDate()
+          }
+          liveRequests += 1
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener(`abort`, async () => {
+              for (let job = 0; job < abortPromiseJobs; job += 1) {
+                await null
+              }
+              reject(new DOMException(`Aborted`, `AbortError`))
+            })
+          })
+        },
+      })
+
+      stream.subscribe(() => {})
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      for (const listener of listeners) listener(`hidden`)
+      for (const listener of listeners) listener(`visible`)
+
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(errors).toEqual([])
+      expect(liveRequests).toBe(2)
+      controller.abort()
+    }
   })
 })
