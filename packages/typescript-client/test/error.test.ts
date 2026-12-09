@@ -104,6 +104,22 @@ describe(`FetchError`, () => {
       )
     })
 
+    it(`should still create a FetchError when a JSON response body is invalid`, async () => {
+      const response = new Response(``, {
+        status: 401,
+        headers: { 'content-type': `application/json` },
+      })
+
+      const error = await FetchError.fromResponse(
+        response,
+        `https://example.com`
+      )
+
+      expect(error).toBeInstanceOf(FetchError)
+      expect(error.status).toBe(401)
+      expect(error.json).toBeUndefined()
+    })
+
     it(`should handle content-type not set in response headers`, async () => {
       const mockResponse = {
         status: 500,
