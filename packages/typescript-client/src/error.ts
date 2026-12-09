@@ -35,7 +35,13 @@ export class FetchError extends Error {
     const contentType = response.headers.get(`content-type`)
     if (!response.bodyUsed) {
       if (contentType && contentType.includes(`application/json`)) {
-        json = (await response.json()) as object
+        try {
+          json = (await response.json()) as object
+        } catch {
+          // Mislabelled or empty body: keep the status so callers still see a
+          // FetchError and can tell a 4xx from a retryable failure.
+          text = ``
+        }
       } else {
         text = await response.text()
       }

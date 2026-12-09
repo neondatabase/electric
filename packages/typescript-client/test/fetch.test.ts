@@ -200,6 +200,26 @@ describe(`createFetchWithBackoff`, () => {
     expect(mockFetchClient).toHaveBeenCalledTimes(1)
   })
 
+  it(`should not retry a 4xx whose JSON content-type has an empty body`, async () => {
+    mockFetchClient.mockResolvedValue(
+      new Response(``, {
+        status: 401,
+        headers: { 'content-type': `application/json` },
+      })
+    )
+
+    const fetchWithBackoff = createFetchWithBackoff(mockFetchClient, {
+      ...BackoffDefaults,
+      initialDelay,
+      maxDelay,
+    })
+
+    await expect(fetchWithBackoff(`https://example.com`)).rejects.toMatchObject(
+      { name: `FetchError`, status: 401 }
+    )
+    expect(mockFetchClient).toHaveBeenCalledTimes(1)
+  })
+
   it(`should honor retry-after header from 503 response`, async () => {
     const retryAfterSeconds = 2
     const mockErrorResponse = new Response(null, {
