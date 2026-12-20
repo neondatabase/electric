@@ -24,6 +24,7 @@ import {
 import {
   FetchError,
   FetchBackoffAbortError,
+  FetchLiveRetryError,
   MissingShapeUrlError,
   InvalidSignalError,
   MissingShapeHandleError,
@@ -792,6 +793,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
     const backOffOpts = {
       ...(options.backoffOptions ?? BackoffDefaults),
+      yieldAfterBackoffOnLive: true,
       onFailedAttempt: () => {
         this.#connected = false
         options.backoffOptions?.onFailedAttempt?.()
@@ -844,6 +846,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
     try {
       await this.#requestShape()
     } catch (err) {
+      this.#connected = false
       this.#error = err
       if (err instanceof Error) {
         this.#syncState = this.#syncState.toErrorState(err)
@@ -1067,6 +1070,10 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
       if (e instanceof FetchBackoffAbortError) {
         return // interrupted
+      }
+
+      if (e instanceof FetchLiveRetryError) {
+        return this.#requestShape()
       }
 
       if (e instanceof StaleCacheError) {
@@ -1340,9 +1347,9 @@ export class ShapeStream<T extends Row<unknown> = Row>
     // Add state-specific parameters (offset, handle, live cache busters, etc.)
     this.#syncState.applyUrlParams(fetchUrl, {
       isSnapshotRequest: subsetParams !== undefined,
-      // Don't long-poll when resuming from pause or refreshing — avoids
-      // a 20s hold during which `isConnected` would be false
-      canLongPoll: !this.#isRefreshing && !resumingFromPause,
+      // Don't long-poll when disconnected, resuming from pause, or refreshing —
+      // avoids a 20s hold during which `isConnected` would be false
+      canLongPoll: !this.#isRefreshing && !resumingFromPause && this.#connected,
     })
     fetchUrl.searchParams.set(LOG_MODE_QUERY_PARAM, this.#mode)
 
@@ -1638,6 +1645,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
 
     const useSse = this.options.liveSse ?? this.options.experimentalLiveSse
     if (
+      this.#connected &&
       this.#syncState.shouldUseSse({
         liveSseEnabled: !!useSse,
         isRefreshing: this.#isRefreshing,
@@ -1748,6 +1756,7 @@ export class ShapeStream<T extends Row<unknown> = Row>
     }
 
     let ignoredStaleResponse = false
+    let yieldingLiveRetry = false
     try {
       let buffer: Array<Message<T>> = []
       await fetchEventSource(fetchUrl.toString(), {
@@ -1808,39 +1817,46 @@ export class ShapeStream<T extends Row<unknown> = Row>
       ) {
         throw error
       }
+      if (error instanceof FetchLiveRetryError) {
+        yieldingLiveRetry = true
+        throw error
+      }
     } finally {
-      // Check if the SSE connection closed too quickly
-      // This can happen when responses are cached or when the proxy/server
-      // is misconfigured for SSE and closes the connection immediately
-      const connectionDuration = Date.now() - this.#lastSseConnectionStartTime!
-      const wasAborted = requestAbortController.signal.aborted
+      if (!yieldingLiveRetry) {
+        // Check if the SSE connection closed too quickly
+        // This can happen when responses are cached or when the proxy/server
+        // is misconfigured for SSE and closes the connection immediately
+        const connectionDuration =
+          Date.now() - this.#lastSseConnectionStartTime!
+        const wasAborted = requestAbortController.signal.aborted
 
-      const transition = this.#syncState.handleSseConnectionClosed({
-        connectionDuration,
-        wasAborted,
-        minConnectionDuration: this.#minSseConnectionDuration,
-        maxShortConnections: this.#maxShortSseConnections,
-      })
-      this.#syncState = transition.state
+        const transition = this.#syncState.handleSseConnectionClosed({
+          connectionDuration,
+          wasAborted,
+          minConnectionDuration: this.#minSseConnectionDuration,
+          maxShortConnections: this.#maxShortSseConnections,
+        })
+        this.#syncState = transition.state
 
-      if (transition.fellBackToLongPolling) {
-        console.warn(
-          `[Electric] SSE connections are closing immediately (possibly due to proxy buffering or misconfiguration). ` +
-            `Falling back to long polling. ` +
-            `Your proxy must support streaming SSE responses (not buffer the complete response). ` +
-            `Configuration: Nginx add 'X-Accel-Buffering: no', Caddy add 'flush_interval -1' to reverse_proxy. ` +
-            `Note: Do NOT disable caching entirely - Electric uses cache headers to enable request collapsing for efficiency.`,
-          new Error(`stack trace`)
-        )
-      } else if (transition.wasShortConnection) {
-        // Exponential backoff with full jitter: random(0, min(cap, base * 2^attempt))
-        const maxDelay = Math.min(
-          this.#sseBackoffMaxDelay,
-          this.#sseBackoffBaseDelay *
-            Math.pow(2, this.#syncState.consecutiveShortSseConnections)
-        )
-        const delayMs = Math.floor(Math.random() * maxDelay)
-        await new Promise((resolve) => setTimeout(resolve, delayMs))
+        if (transition.fellBackToLongPolling) {
+          console.warn(
+            `[Electric] SSE connections are closing immediately (possibly due to proxy buffering or misconfiguration). ` +
+              `Falling back to long polling. ` +
+              `Your proxy must support streaming SSE responses (not buffer the complete response). ` +
+              `Configuration: Nginx add 'X-Accel-Buffering: no', Caddy add 'flush_interval -1' to reverse_proxy. ` +
+              `Note: Do NOT disable caching entirely - Electric uses cache headers to enable request collapsing for efficiency.`,
+            new Error(`stack trace`)
+          )
+        } else if (transition.wasShortConnection) {
+          // Exponential backoff with full jitter: random(0, min(cap, base * 2^attempt))
+          const maxDelay = Math.min(
+            this.#sseBackoffMaxDelay,
+            this.#sseBackoffBaseDelay *
+              Math.pow(2, this.#syncState.consecutiveShortSseConnections)
+          )
+          const delayMs = Math.floor(Math.random() * maxDelay)
+          await new Promise((resolve) => setTimeout(resolve, delayMs))
+        }
       }
     }
   }

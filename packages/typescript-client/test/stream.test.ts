@@ -1681,6 +1681,441 @@ describe(`ShapeStream`, () => {
     expect(requestCount).toBeLessThan(200)
   })
 
+  describe(`live reconnection and multi-chunk prefetching`, () => {
+    it(`retries failed live=true requests without live=true while disconnected without invoking onError`, async () => {
+      const requestedUrls: string[] = []
+      const onError = vi.fn()
+      let releaseSecondLive!: () => void
+      const secondLiveReached = new Promise<void>((resolve) => {
+        releaseSecondLive = resolve
+      })
+
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input.toString()
+          requestedUrls.push(url)
+
+          if (requestedUrls.length === 1) {
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `0_0`,
+                  'electric-schema': `{}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          // First live=true poll fails with a network error
+          if (requestedUrls.length === 2) {
+            throw new TypeError(`Failed to fetch`)
+          }
+
+          // Disconnected catch-up succeeds without live=true
+          if (requestedUrls.length === 3) {
+            expect(stream.isConnected()).toBe(false)
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `0_0`,
+                  'electric-schema': `{}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          // Reconnected live=true poll
+          releaseSecondLive()
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              `abort`,
+              () => reject(new Error(`aborted`)),
+              { once: true }
+            )
+          })
+        }
+      )
+
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        fetchClient: fetchMock,
+        liveSse: false,
+        backoffOptions: {
+          initialDelay: 5,
+          maxDelay: 10,
+          multiplier: 1,
+          maxRetries: Infinity,
+        },
+        onError,
+      })
+
+      const unsub = stream.subscribe(() => {})
+      await secondLiveReached
+
+      expect(onError).not.toHaveBeenCalled()
+      expect(requestedUrls[1]).toContain(`live=true`)
+      expect(requestedUrls[2]).not.toContain(`live=true`)
+      expect(requestedUrls[3]).toContain(`live=true`)
+      expect(stream.isConnected()).toBe(true)
+
+      unsub()
+    })
+
+    it(`retries without live=true after ErrorState recovery on mid-response failure`, async () => {
+      const requestedUrls: string[] = []
+      const onError = vi.fn(() => ({}))
+      let releaseResumedLive!: () => void
+      const resumedLiveReached = new Promise<void>((resolve) => {
+        releaseResumedLive = resolve
+      })
+
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input.toString()
+          requestedUrls.push(url)
+
+          if (requestedUrls.length === 1) {
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `0_0`,
+                  'electric-schema': `{}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          // live=true response returns malformed JSON non-array after headers open (#connected was true)
+          if (requestedUrls.length === 2) {
+            return new Response(`{"bad":"body"}`, {
+              status: 200,
+              headers: {
+                'electric-handle': `h1`,
+                'electric-offset': `0_0`,
+                'electric-schema': `{}`,
+                'electric-cursor': `c1`,
+              },
+            })
+          }
+
+          if (requestedUrls.length === 3) {
+            expect(stream.isConnected()).toBe(false)
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `0_0`,
+                  'electric-schema': `{}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          releaseResumedLive()
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              `abort`,
+              () => reject(new Error(`aborted`)),
+              { once: true }
+            )
+          })
+        }
+      )
+
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        fetchClient: fetchMock,
+        liveSse: false,
+        backoffOptions: {
+          initialDelay: 5,
+          maxDelay: 10,
+          multiplier: 1,
+          maxRetries: Infinity,
+        },
+        onError,
+      })
+
+      const unsub = stream.subscribe(() => {})
+      await resumedLiveReached
+
+      expect(onError).toHaveBeenCalledTimes(1)
+      expect(requestedUrls[1]).toContain(`live=true`)
+      expect(requestedUrls[2]).not.toContain(`live=true`)
+      expect(requestedUrls[3]).toContain(`live=true`)
+      expect(stream.isConnected()).toBe(true)
+
+      unsub()
+    })
+
+    it(`does not count offline live=true retries as short SSE connections when liveSse is true`, async () => {
+      const requestedUrls: string[] = []
+      const sseHeaders = {
+        'content-type': `text/event-stream`,
+        'electric-handle': `h1`,
+        'electric-offset': `0_0`,
+        'electric-schema': `{}`,
+        'electric-cursor': `c1`,
+      }
+
+      let sseOpenedResolve!: () => void
+      const sseOpened = new Promise<void>((resolve) => {
+        sseOpenedResolve = resolve
+      })
+
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input.toString()
+          requestedUrls.push(url)
+
+          if (requestedUrls.length === 1) {
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `0_0`,
+                  'electric-schema': `{}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          // First live SSE connection fails at network layer (would have incremented short SSE counter)
+          if (requestedUrls.length === 2) {
+            throw new TypeError(`Failed to fetch`)
+          }
+
+          // Catch-up non-live GET
+          if (requestedUrls.length === 3) {
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `0_0`,
+                  'electric-schema': `{}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          // Should still open SSE without having fallen back to long polling
+          sseOpenedResolve()
+          const body = new ReadableStream({
+            start(controller) {
+              init?.signal?.addEventListener(
+                `abort`,
+                () => controller.close(),
+                { once: true }
+              )
+            },
+          })
+          return new Response(body, { status: 200, headers: sseHeaders })
+        }
+      )
+
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        fetchClient: fetchMock,
+        liveSse: true,
+        backoffOptions: {
+          initialDelay: 5,
+          maxDelay: 10,
+          multiplier: 1,
+          maxRetries: Infinity,
+        },
+      })
+
+      const unsub = stream.subscribe(() => {})
+      await sseOpened
+
+      expect(requestedUrls[1]).toContain(`live_sse=true`)
+      expect(requestedUrls[2]).not.toContain(`live=true`)
+      expect(requestedUrls[2]).not.toContain(`live_sse=true`)
+      expect(requestedUrls[3]).toContain(`live_sse=true`)
+
+      unsub()
+    })
+
+    it(`omits live and cursor and engages chunk prefetching during multi-chunk live bursts`, async () => {
+      const requestedUrls: string[] = []
+      const upToDateValues: boolean[] = []
+      let releaseFinalLive!: () => void
+      const finalLiveReached = new Promise<void>((resolve) => {
+        releaseFinalLive = resolve
+      })
+
+      let releaseChunk2Subscriber!: () => void
+      const chunk2SubscriberHold = new Promise<void>((resolve) => {
+        releaseChunk2Subscriber = resolve
+      })
+      let chunk3PrefetchedBeforeChunk2Done = false
+
+      const makeRow = (id: number, offset: string) => ({
+        offset,
+        key: `k-${id}`,
+        value: { id },
+        headers: { operation: `insert` },
+      })
+
+      const fetchMock = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input.toString()
+          requestedUrls.push(url)
+
+          const parsed = new URL(url)
+          const offset = parsed.searchParams.get(`offset`)
+
+          if (offset === `-1`) {
+            return new Response(
+              JSON.stringify([{ headers: { control: `up-to-date` } }]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `0_0`,
+                  'electric-schema': `{"id":{"type":"int4"}}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          if (offset === `0_0` && parsed.searchParams.get(`live`) === `true`) {
+            return new Response(JSON.stringify([makeRow(1, `10_0`)]), {
+              status: 200,
+              headers: {
+                'electric-handle': `h1`,
+                'electric-offset': `10_0`,
+                'electric-cursor': `cur-1`,
+              },
+            })
+          }
+
+          if (offset === `10_0`) {
+            return new Response(JSON.stringify([makeRow(2, `20_0`)]), {
+              status: 200,
+              headers: {
+                'electric-handle': `h1`,
+                'electric-offset': `20_0`,
+                'electric-schema': `{"id":{"type":"int4"}}`,
+              },
+            })
+          }
+
+          if (offset === `20_0`) {
+            return new Response(JSON.stringify([makeRow(3, `30_0`)]), {
+              status: 200,
+              headers: {
+                'electric-handle': `h1`,
+                'electric-offset': `30_0`,
+                'electric-schema': `{"id":{"type":"int4"}}`,
+              },
+            })
+          }
+
+          if (offset === `30_0`) {
+            return new Response(
+              JSON.stringify([
+                makeRow(4, `40_0`),
+                { headers: { control: `up-to-date` } },
+              ]),
+              {
+                status: 200,
+                headers: {
+                  'electric-handle': `h1`,
+                  'electric-offset': `40_0`,
+                  'electric-schema': `{"id":{"type":"int4"}}`,
+                  'electric-up-to-date': ``,
+                },
+              }
+            )
+          }
+
+          if (offset === `40_0`) {
+            releaseFinalLive()
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener(
+                `abort`,
+                () => reject(new Error(`aborted`)),
+                { once: true }
+              )
+            })
+          }
+
+          throw new Error(`Unexpected request: ${url}`)
+        }
+      )
+
+      const stream = new ShapeStream({
+        url: shapeUrl,
+        params: { table: `test` },
+        signal: aborter.signal,
+        fetchClient: fetchMock,
+        liveSse: false,
+      })
+
+      const unsub = stream.subscribe(async (messages) => {
+        upToDateValues.push(stream.isUpToDate)
+        if (messages.some((m) => isChangeMessage(m) && m.value.id === 2)) {
+          // Wait one macrotask before finishing Chunk 2 delivery; PrefetchQueue
+          // must already have prefetched Chunk 3 ahead while Chunk 2 is processing
+          await resolveInMacrotask(undefined)
+          chunk3PrefetchedBeforeChunk2Done = requestedUrls.some((u) =>
+            u.includes(`offset=20_0`)
+          )
+          releaseChunk2Subscriber()
+        }
+      })
+
+      await chunk2SubscriberHold
+      await finalLiveReached
+
+      // Chunks 2, 3, and 4 must omit live=true and cursor
+      const chunk2 = requestedUrls.find((u) => u.includes(`offset=10_0`))!
+      const chunk3 = requestedUrls.find((u) => u.includes(`offset=20_0`))!
+      const chunk4 = requestedUrls.find((u) => u.includes(`offset=30_0`))!
+      const finalLive = requestedUrls.find((u) => u.includes(`offset=40_0`))!
+
+      for (const chunkUrl of [chunk2, chunk3, chunk4]) {
+        const params = new URL(chunkUrl).searchParams
+        expect(params.has(`live`)).toBe(false)
+        expect(params.has(`cursor`)).toBe(false)
+      }
+
+      expect(chunk3PrefetchedBeforeChunk2Done).toBe(true)
+      expect(upToDateValues.every(Boolean)).toBe(true)
+      expect(new URL(finalLive).searchParams.get(`live`)).toBe(`true`)
+
+      unsub()
+    })
+  })
+
   describe(`HTTP URL warning`, () => {
     let windowWasPresent: boolean
     let originalWindow: typeof globalThis.window
