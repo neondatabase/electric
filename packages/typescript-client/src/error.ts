@@ -52,6 +52,13 @@ export class FetchBackoffAbortError extends Error {
   }
 }
 
+export class FetchLiveRetryError extends Error {
+  constructor() {
+    super(`Live request failed and should retry without live polling`)
+    this.name = `FetchLiveRetryError`
+  }
+}
+
 export class InvalidShapeOptionsError extends Error {
   constructor(message: string) {
     super(message)

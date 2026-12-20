@@ -1418,3 +1418,111 @@ describe(`mutation testing`, () => {
     })
   }
 })
+
+describe(`LiveState catchingUp behavior`, () => {
+  it(`enters catchingUp on non-SSE batch without up-to-date and omits live and cursor params`, () => {
+    const { state: live } = scenario()
+      .response({ responseHandle: `h1`, responseCursor: `cur-1` })
+      .expectKind(`syncing`)
+      .messages({ currentCursor: `cur-1` })
+      .expectKind(`live`)
+      .done()
+
+    const chunk1 = live.handleMessageBatch(
+      makeMessageBatchInput({
+        hasMessages: true,
+        hasUpToDateMessage: false,
+        isSse: false,
+      })
+    )
+    expect(chunk1.state).toBeInstanceOf(LiveState)
+    expect(chunk1.state.kind).toBe(`live`)
+    expect(chunk1.state.isUpToDate).toBe(true)
+    expect((chunk1.state as LiveState).catchingUp).toBe(true)
+    expect(
+      (chunk1.state as LiveState).shouldUseSse({
+        liveSseEnabled: true,
+        isRefreshing: false,
+        resumingFromPause: false,
+      })
+    ).toBe(false)
+
+    const url = new URL(`https://example.com/v1/shape`)
+    chunk1.state.applyUrlParams(url, {
+      isSnapshotRequest: false,
+      canLongPoll: true,
+    })
+    expect(url.searchParams.has(LIVE_CACHE_BUSTER_QUERY_PARAM)).toBe(false)
+    expect(url.searchParams.has(LIVE_QUERY_PARAM)).toBe(false)
+
+    const renamed = chunk1.state.withHandle(`h2`)
+    expect((renamed as LiveState).catchingUp).toBe(true)
+  })
+
+  it(`does not enter catchingUp on SSE batch without up-to-date`, () => {
+    const { state: live } = scenario()
+      .response({ responseHandle: `h1`, responseCursor: `cur-1` })
+      .expectKind(`syncing`)
+      .messages({ currentCursor: `cur-1` })
+      .expectKind(`live`)
+      .done()
+
+    const sseChunk = live.handleMessageBatch(
+      makeMessageBatchInput({
+        hasMessages: true,
+        hasUpToDateMessage: false,
+        isSse: true,
+      })
+    )
+    expect((sseChunk.state as LiveState).catchingUp).toBe(false)
+  })
+
+  it(`preserves catchingUp on 200 metadata and clears it on up-to-date or 204`, () => {
+    const liveCatchingUp = new LiveState(
+      makeShared({ handle: `h1`, offset: `10_0`, liveCacheBuster: `cur-1` }),
+      { catchingUp: true }
+    )
+
+    const after200 = liveCatchingUp.handleResponseMetadata({
+      status: 200,
+      responseHandle: `h1`,
+      responseOffset: `20_0`,
+      responseCursor: `cur-2`,
+      expiredHandle: null,
+      maxStaleCacheRetries: 3,
+      createCacheBuster: () => `cb`,
+      now: 1_000,
+    })
+    expect(after200.action).toBe(`accepted`)
+    expect((after200.state as LiveState).catchingUp).toBe(true)
+
+    const afterUpToDate = after200.state.handleMessageBatch(
+      makeMessageBatchInput({
+        hasMessages: true,
+        hasUpToDateMessage: true,
+        isSse: false,
+        currentCursor: `cur-2`,
+      })
+    )
+    expect((afterUpToDate.state as LiveState).catchingUp).toBe(false)
+    const liveUrl = new URL(`https://example.com/v1/shape`)
+    afterUpToDate.state.applyUrlParams(liveUrl, {
+      isSnapshotRequest: false,
+      canLongPoll: true,
+    })
+    expect(liveUrl.searchParams.get(LIVE_QUERY_PARAM)).toBe(`true`)
+
+    const after204 = liveCatchingUp.handleResponseMetadata({
+      status: 204,
+      responseHandle: `h1`,
+      responseOffset: `20_0`,
+      responseCursor: `cur-3`,
+      expiredHandle: null,
+      maxStaleCacheRetries: 3,
+      createCacheBuster: () => `cb`,
+      now: 2_000,
+    })
+    expect(after204.action).toBe(`accepted`)
+    expect((after204.state as LiveState).catchingUp).toBe(false)
+  })
+})

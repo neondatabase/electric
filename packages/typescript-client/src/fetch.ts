@@ -18,6 +18,7 @@ import {
 import {
   FetchError,
   FetchBackoffAbortError,
+  FetchLiveRetryError,
   MissingHeadersError,
 } from './error'
 
@@ -44,6 +45,12 @@ export interface BackoffOptions {
    * where clients may go offline and come back later.
    */
   maxRetries?: number
+  /**
+   * When true, if a `live=true` request fails and sleeps backoff, throw
+   * `FetchLiveRetryError` instead of replaying the same `live=true` URL so the
+   * caller can rebuild a non-live catch-up URL.
+   */
+  yieldAfterBackoffOnLive?: boolean
 }
 
 export const BackoffDefaults = {
@@ -101,6 +108,24 @@ async function abortableSleep(
   })
 }
 
+export function isLivePollUrl(url: Parameters<typeof fetch>[0]): boolean {
+  try {
+    const raw =
+      typeof url === `string`
+        ? url
+        : url instanceof Request
+          ? url.url
+          : url.toString()
+    const base =
+      typeof globalThis.location?.href === `string`
+        ? globalThis.location.href
+        : `http://localhost`
+    return new URL(raw, base).searchParams.get(LIVE_QUERY_PARAM) === `true`
+  } catch {
+    return false
+  }
+}
+
 export function createFetchWithBackoff(
   fetchClient: typeof fetch,
   backoffOptions: BackoffOptions = BackoffDefaults
@@ -112,6 +137,7 @@ export function createFetchWithBackoff(
     debug = false,
     onFailedAttempt,
     maxRetries = Infinity,
+    yieldAfterBackoffOnLive = false,
   } = backoffOptions
   return async (...args: Parameters<typeof fetch>): Promise<Response> => {
     const url = args[0]
@@ -182,6 +208,10 @@ export function createFetchWithBackoff(
           // Wait for the calculated duration, but let stream-level aborts
           // interrupt the backoff immediately (e.g. system wake reconnects).
           await abortableSleep(waitMs, options?.signal ?? undefined)
+
+          if (yieldAfterBackoffOnLive && isLivePollUrl(url)) {
+            throw new FetchLiveRetryError()
+          }
 
           // Increase the delay for the next attempt (capped at maxDelay)
           delay = Math.min(delay * multiplier, maxDelay)

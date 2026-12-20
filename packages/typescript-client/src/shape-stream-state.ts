@@ -479,18 +479,21 @@ export class LiveState extends ActiveState {
   readonly kind = `live` as const
   readonly #consecutiveShortSseConnections: number
   readonly #sseFallbackToLongPolling: boolean
+  readonly #catchingUp: boolean
 
   constructor(
     shared: SharedStateFields,
     sseState?: {
       consecutiveShortSseConnections?: number
       sseFallbackToLongPolling?: boolean
+      catchingUp?: boolean
     }
   ) {
     super(shared)
     this.#consecutiveShortSseConnections =
       sseState?.consecutiveShortSseConnections ?? 0
     this.#sseFallbackToLongPolling = sseState?.sseFallbackToLongPolling ?? false
+    this.#catchingUp = sseState?.catchingUp ?? false
   }
 
   get isUpToDate(): boolean {
@@ -505,14 +508,20 @@ export class LiveState extends ActiveState {
     return this.#sseFallbackToLongPolling
   }
 
+  get catchingUp(): boolean {
+    return this.#catchingUp
+  }
+
   withHandle(handle: string): LiveState {
     return new LiveState({ ...this.currentFields, handle }, this.sseState)
   }
 
   applyUrlParams(url: URL, context: UrlParamsContext): void {
     super.applyUrlParams(url, context)
-    // Snapshot requests (with subsetParams) should never use live polling
-    if (!context.isSnapshotRequest) {
+    // Snapshot requests (with subsetParams) should never use live polling.
+    // Non-SSE multi-chunk bursts catching up in LiveState omit live and cursor
+    // so createFetchWithChunkBuffer can prefetch subsequent chunks.
+    if (!context.isSnapshotRequest && !this.#catchingUp) {
       url.searchParams.set(LIVE_CACHE_BUSTER_QUERY_PARAM, this.liveCacheBuster)
       if (context.canLongPoll) {
         url.searchParams.set(LIVE_QUERY_PARAM, `true`)
@@ -524,6 +533,7 @@ export class LiveState extends ActiveState {
     return {
       consecutiveShortSseConnections: this.#consecutiveShortSseConnections,
       sseFallbackToLongPolling: this.#sseFallbackToLongPolling,
+      catchingUp: this.#catchingUp,
     }
   }
 
@@ -536,8 +546,33 @@ export class LiveState extends ActiveState {
     const shared = this.parseResponseFields(input)
     return {
       action: `accepted`,
-      state: new LiveState(shared, this.sseState),
+      state: new LiveState(shared, {
+        ...this.sseState,
+        catchingUp: input.status === 204 ? false : this.#catchingUp,
+      }),
     }
+  }
+
+  handleMessageBatch(input: MessageBatchInput): MessageBatchTransition {
+    if (!input.hasMessages) {
+      return { state: this, suppressUpToDate: false, becameUpToDate: false }
+    }
+
+    if (!input.hasUpToDateMessage) {
+      if (!input.isSse && !this.#catchingUp) {
+        return {
+          state: new LiveState(this.currentFields, {
+            ...this.sseState,
+            catchingUp: true,
+          }),
+          suppressUpToDate: false,
+          becameUpToDate: false,
+        }
+      }
+      return { state: this, suppressUpToDate: false, becameUpToDate: false }
+    }
+
+    return super.handleMessageBatch(input)
   }
 
   protected onUpToDate(
@@ -545,7 +580,10 @@ export class LiveState extends ActiveState {
     _input: MessageBatchInput
   ): MessageBatchTransition {
     return {
-      state: new LiveState(shared, this.sseState),
+      state: new LiveState(shared, {
+        ...this.sseState,
+        catchingUp: false,
+      }),
       suppressUpToDate: false,
       becameUpToDate: true,
     }
@@ -560,6 +598,7 @@ export class LiveState extends ActiveState {
       opts.liveSseEnabled &&
       !opts.isRefreshing &&
       !opts.resumingFromPause &&
+      !this.#catchingUp &&
       !this.#sseFallbackToLongPolling
     )
   }
@@ -589,6 +628,7 @@ export class LiveState extends ActiveState {
       state: new LiveState(this.currentFields, {
         consecutiveShortSseConnections: nextConsecutiveShort,
         sseFallbackToLongPolling: nextFallback,
+        catchingUp: this.#catchingUp,
       }),
       fellBackToLongPolling,
       wasShortConnection,

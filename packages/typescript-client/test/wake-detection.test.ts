@@ -681,7 +681,7 @@ describe(`Wake detection`, () => {
       fetchSignals.some((signal) => signal.reason === `live-request-timeout`)
     ).toBe(true)
     expect(fetchUrls.length).toBeGreaterThan(4)
-    expect(fetchUrls[4]).toContain(`live=true`)
+    expect(fetchUrls[4]).not.toContain(`live=true`)
 
     unsub()
     aborter.abort()

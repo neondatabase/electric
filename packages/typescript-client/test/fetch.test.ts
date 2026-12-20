@@ -8,7 +8,11 @@ import {
   type Mock,
 } from 'vitest'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { FetchError, FetchBackoffAbortError } from '../src/error'
+import {
+  FetchError,
+  FetchBackoffAbortError,
+  FetchLiveRetryError,
+} from '../src/error'
 import {
   createFetchWithBackoff,
   BackoffDefaults,
@@ -228,6 +232,63 @@ describe(`createFetchWithBackoff`, () => {
     expect(elapsed).toBeGreaterThanOrEqual(retryAfterSeconds * 1000 - 100)
     expect(mockFetchClient).toHaveBeenCalledTimes(2)
     expect(result.ok).toBe(true)
+  })
+
+  it(`should throw FetchLiveRetryError after backoff when yieldAfterBackoffOnLive is enabled on live=true`, async () => {
+    const onFailedAttempt = vi.fn()
+    mockFetchClient.mockRejectedValue(new TypeError(`Failed to fetch`))
+
+    const fetchWithBackoff = createFetchWithBackoff(mockFetchClient, {
+      initialDelay: 5,
+      maxDelay: 10,
+      multiplier: 2,
+      maxRetries: Infinity,
+      onFailedAttempt,
+      yieldAfterBackoffOnLive: true,
+    })
+
+    await expect(
+      fetchWithBackoff(`https://example.com/v1/shape?table=foo&live=true`)
+    ).rejects.toThrow(FetchLiveRetryError)
+    expect(mockFetchClient).toHaveBeenCalledTimes(1)
+    expect(onFailedAttempt).toHaveBeenCalledTimes(1)
+  })
+
+  it(`should replay non-live requests inside createFetchWithBackoff even when yieldAfterBackoffOnLive is enabled`, async () => {
+    mockFetchClient
+      .mockRejectedValueOnce(new TypeError(`Failed to fetch`))
+      .mockResolvedValueOnce(new Response(`[]`, { status: 200 }))
+
+    const fetchWithBackoff = createFetchWithBackoff(mockFetchClient, {
+      initialDelay: 5,
+      maxDelay: 10,
+      multiplier: 2,
+      maxRetries: Infinity,
+      yieldAfterBackoffOnLive: true,
+    })
+
+    const result = await fetchWithBackoff(
+      `https://example.com/v1/shape?table=foo`
+    )
+    expect(result.ok).toBe(true)
+    expect(mockFetchClient).toHaveBeenCalledTimes(2)
+  })
+
+  it(`should throw original error when maxRetries is 0 on live=true`, async () => {
+    mockFetchClient.mockRejectedValue(new TypeError(`Failed to fetch`))
+
+    const fetchWithBackoff = createFetchWithBackoff(mockFetchClient, {
+      initialDelay: 5,
+      maxDelay: 10,
+      multiplier: 2,
+      maxRetries: 0,
+      yieldAfterBackoffOnLive: true,
+    })
+
+    await expect(
+      fetchWithBackoff(`https://example.com/v1/shape?table=foo&live=true`)
+    ).rejects.toThrow(`Failed to fetch`)
+    expect(mockFetchClient).toHaveBeenCalledTimes(1)
   })
 
   // it(`should retry multiple times and eventually throw if no success`, async () => {
