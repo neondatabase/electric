@@ -1,4 +1,47 @@
-name: Changesets
+Annotations
+1 error and 1 warning
+Make a PR or publish
+failed 1 hour ago in 5m 1s
+
+3s
+7s
+1s
+3s
+4s
+32s
+1m 2s
+3m 3s
+. ci:publish:hex-electric: └─ (electric 1.8.2) lib/electric/shape_cache/pure_file_storage.ex: Electric.ShapeCache.PureFileStorage.terminate/1
+. ci:publish:hex-electric:     warning: documentation references type "Electric.Shapes.Consumer.Effects.t()" but the module Electric.Shapes.Consumer.Effects is hidden
+. ci:publish:hex-electric:     │
+. ci:publish:hex-electric:  22 │   def transactions_to_effects(txns, %Shape{} = shape, opts \\ [])
+. ci:publish:hex-electric:     │   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+. ci:publish:hex-electric:     │
+. ci:publish:hex-electric:     └─ (electric 1.8.2) lib/electric/shapes/consumer/transaction_converter.ex:22: Electric.Shapes.Consumer.TransactionConverter.transactions_to_effects/3
+. ci:publish:hex-electric: warning: documentation references callback "c:Electric.ShapeCache.Storage.write_move_in_snapshot!/3" but it is hidden
+. ci:publish:hex-electric: └─ (electric 1.8.2) lib/electric/shape_cache/pure_file_storage.ex: Electric.ShapeCache.PureFileStorage.write_move_in_snapshot!/3
+. ci:publish:hex-electric:     warning: documentation references type "Electric.Shapes.Filter.Indexes.SubqueryIndex.t()" but the module Electric.Shapes.Filter.Indexes.SubqueryIndex is hidden
+. ci:publish:hex-electric:     │
+. ci:publish:hex-electric:  47 │   @doc """
+. ci:publish:hex-electric:     │   ~~~~~~~~
+. ci:publish:hex-electric:     │
+. ci:publish:hex-electric:     └─ (electric 1.8.2) lib/electric/shapes/where_clause.ex:47: Electric.Shapes.WhereClause.subquery_member_from_index/2
+. ci:publish:hex-electric:     warning: documentation references function "OpenTelemetry.with_child_span/4" but it is undefined or private
+. ci:publish:hex-electric:     │
+. ci:publish:hex-electric:   8 │   Child spans of a sampled span should use `OpenTelemetry.with_child_span/4` to ensure that
+. ci:publish:hex-electric:     │   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+. ci:publish:hex-electric:     │
+. ci:publish:hex-electric:     └─ lib/electric/telemetry/sampler.ex:8: Electric.Telemetry.Sampler (module)
+. ci:publish:hex-electric: View html docs at "doc/index.html"
+. ci:publish:hex-electric: View markdown docs at "doc/llms.txt"
+. ci:publish:hex-electric: View epub docs at "doc/electric.epub"
+. ci:publish:hex-electric: ** (Mix) Workload Identity authentication failed, Hex did not grant a token for package:hexpm/electric: access_denied: No matching workload identity (HTTP 403)
+. ci:publish:hex-electric:  ELIFECYCLE  Command failed with exit code 1.
+. ci:publish:hex-electric:  WARN   Local package.json exists, but node_modules missing, did you mean to install?
+. ci:publish:hex-electric: Failed
+ ELIFECYCLE  Command failed with exit code 1.
+ ELIFECYCLE  Command failed with exit code 1.
+Error: Publish command exited with code 1
 
 on:
   push:
