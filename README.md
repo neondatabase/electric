@@ -45,6 +45,7 @@ Real-time sync for Postgres.
 - [About](https://electric-sql.com/about)
 - [Docs](https://electric-sql.com/docs)
 - [Demos](https://electric-sql.com/demos) (also see the [`./examples` folder](./examples))
+- [Release workflow and credentials](./docs/releasing.md)
 
 ## What is Electric?
 

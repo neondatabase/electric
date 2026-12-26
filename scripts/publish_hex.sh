@@ -31,4 +31,10 @@ if curl -sf "https://hex.pm/api/packages/${HEX_PACKAGE_NAME}/releases/${VERSION}
 fi
 
 echo "Version ${VERSION} not found on hex.pm, publishing..."
+
+if [ -z "${HEX_API_KEY:-}" ]; then
+  echo "::error::Hex publication requires HEX_API_KEY. Add it as a repository Actions secret; see docs/releasing.md."
+  exit 1
+fi
+
 mix do deps.get + hex.publish --yes
